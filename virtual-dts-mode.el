@@ -48,7 +48,7 @@
 ;;; Customization options
 ;;; ----------------------------------------------------------------------------
 (defgroup virtual-dts nil
-  "Control TP-Link Kasa smart home devices."
+  "Major mode for viewing Device Tree binary files."
   :prefix "virtual-dts-"
   :group 'hardware)
 (defcustom virtual-dts-show-stderr nil
@@ -56,11 +56,16 @@
   :type 'boolean
   :group 'virtual-dts)
 (defcustom virtual-dts-readonly nil
-  "If virtual-dts buffers should be opened read-only by default.
-
-Value is used when calling `read-only-mode'. See `read-only-mode' for supported values."
+  "When non-nil, open virtual-dts buffers read-only by default."
   :type 'boolean
   :group 'virtual-dts)
+
+(defvar-local virtual-dts--saving nil
+  "Non-nil while a virtual-dts buffer is being saved.")
+(defvar-local virtual-dts-saved-position nil
+  "Buffer position to restore after saving a virtual-dts buffer.")
+(defvar-local virtual-dts--dtb-buffer nil
+  "Temporary dtb buffer produced during the current save.")
 
 ;;;###autoload
 (defun virtual-dts-buffer (file)
@@ -68,110 +73,118 @@ Value is used when calling `read-only-mode'. See `read-only-mode' for supported 
   ;; Invoke `dtc', ensuring all output is read
   (let* ((dtb-buffer (find-file-noselect file))
          (dtb-base-name (file-name-base file))
-         (dts-buffer (get-buffer-create (format "*%s.dts" dtb-base-name)))
-         (stdout (generate-new-buffer (format "*%s.dts<stdout>" dtb-base-name)))
-         (stderr (generate-new-buffer (format "*%s.dts<stderr>" dtb-base-name)))
-         (process (make-process :name "dtc"
-                                :command (append (list "dtc" "-I" "dtb" "-O" "dts" (file-local-name (buffer-file-name dtb-buffer))))
-                                :buffer stdout
-                                :stderr stderr
-                                :file-handler (lambda (process output)
-                                                (with-current-buffer (process-buffer process)
-                                                  (insert output)))))
-         (stderr-process (get-buffer-process stderr)))
-
-    ;; Don't include the "Process <name> finished" messages
-    (set-process-sentinel process (lambda (process event) (message "Process %s has terminated: %s" process event)))
-    (set-process-sentinel stderr-process (lambda (process event) (message "Process %s has terminated: %s" process event)))
-
-    (unless (and process stderr-process) (error "Process unexpectedly nil"))
-    (while (accept-process-output process))
-    (while (accept-process-output stderr-process))
-
-    ;; Ensure `read-only-mode' is off, and clear `dts-buffer' output from previous runs
-    (with-current-buffer dts-buffer (read-only-mode 0) (erase-buffer))
-
-    ;; Append `stdout' to `dts-buffer'
-    (with-current-buffer stdout (append-to-buffer dts-buffer (point-min) (point-max)))
-
-    (with-current-buffer stderr
-      ;; Append contents of `stderr' to `dts-buffer'
-      ;; Prepend `//' (comment) to each line of stderr from `dtc'
-      (save-excursion
-        ;; Show a message (unlikely) or popup buffer (likely) with the `dtc' stderr
-        (when virtual-dts-show-stderr (display-message-or-buffer (buffer-string)))
-
-        (goto-char (point-min))
-        (insert "\n")
-        (while (not (eobp))
-          (beginning-of-line)
-          (insert "// ")
-          (forward-line 1)))
-
-      ;; Append the `dtc' warnings to `dts-buffer' as comments
-      (append-to-buffer dts-buffer (point-min) (point-max))
-
-      ;; Delete the intermediate 'stdout' and `stderr' buffers
-      (kill-buffer stdout)
-      (kill-buffer stderr))
-
-    ;; Return the `dts' buffer
-    dts-buffer))
+         (stdout (generate-new-buffer (format " *%s.dts<stdout>" dtb-base-name)))
+         (stderr (generate-new-buffer (format " *%s.dts<stderr>" dtb-base-name)))
+         process
+         stderr-process)
+    (unwind-protect
+        (progn
+          (setq process
+                (make-process :name "dtc"
+                              :command (list "dtc" "-I" "dtb" "-O" "dts"
+                                             (file-local-name (buffer-file-name dtb-buffer)))
+                              :buffer stdout
+                              :stderr stderr
+                              :file-handler t
+                              :noquery t))
+          (setq stderr-process (get-buffer-process stderr))
+          (unless (and process stderr-process)
+            (error "Process unexpectedly nil"))
+          (set-process-sentinel process #'ignore)
+          (set-process-sentinel stderr-process #'ignore)
+          (while (process-live-p process)
+            (accept-process-output process 0.1))
+          (while (process-live-p stderr-process)
+            (accept-process-output stderr-process 0.1))
+          (let ((status (process-exit-status process)))
+            (unless (eql status 0)
+              (user-error "dtc failed for %s: %s"
+                          file
+                          (string-trim (with-current-buffer stderr
+                                         (buffer-string))))))
+          (let ((dts-buffer (generate-new-buffer (format "*%s.dts" dtb-base-name))))
+            (with-current-buffer stdout
+              (append-to-buffer dts-buffer (point-min) (point-max)))
+            (with-current-buffer stderr
+              (when virtual-dts-show-stderr
+                (display-message-or-buffer (buffer-string)))
+              (save-excursion
+                (goto-char (point-min))
+                (insert "\n")
+                (while (not (eobp))
+                  (beginning-of-line)
+                  (insert "// ")
+                  (forward-line 1)))
+              (append-to-buffer dts-buffer (point-min) (point-max)))
+            dts-buffer))
+      (when (and process (process-live-p process))
+        (delete-process process))
+      (when (and stderr-process (process-live-p stderr-process))
+        (delete-process stderr-process))
+      (when (buffer-live-p stdout)
+        (kill-buffer stdout))
+      (when (buffer-live-p stderr)
+        (kill-buffer stderr)))))
 
 ;;;###autoload
 (defun virtual-dts-to-dtb (buffer)
-  "Convert a `dts' FILE back to a `dtb' buffer."
+  "Convert a `dts' BUFFER back to a `dtb' buffer."
   ;; Invoke `dtc', ensuring all output is read
-  (let* ((inhibit-read-only t)
-         (dtb-base-name (file-name-base (buffer-file-name buffer)))
-         (dtb-buffer (get-buffer-create (format "*%s.dtb" dtb-base-name)))
-         (stdout (generate-new-buffer (format "*%s.dtb<stdout>" dtb-base-name)))
-         (stderr (generate-new-buffer (format "*%s.dtb<stderr>" dtb-base-name)))
-         (process (make-process :name "dtc"
-                                :command (append (list "dtc" "-@" "-I" "dts" "-O" "dtb" "-"))
-                                ;; :command (append (list "rev"))
-                                :buffer stdout
-                                :stderr stderr
-                                :coding 'binary
-                                :connection-type 'pipe
-                                ))
-         (stderr-process (get-buffer-process stderr)))
-
-    ;; Don't include the "Process <name> finished" messages
-    (set-process-sentinel process (lambda (process event) (message "Process %s has terminated: %s" process event)))
-    (set-process-sentinel stderr-process (lambda (process event) (message "Process %s has terminated: %s" process event)))
-
-    (message "Sending input")
-    (with-current-buffer buffer (process-send-region process (point-min) (point-max)))
-    (message "Sending EOF")
-    (process-send-eof process)
-    (message "Sent EOF")
-
-    (unless (and process stderr-process) (error "Process unexpectedly nil"))
-    (message "Accepting process output")
-    (while (accept-process-output process 1))
-    (message "Accepting process stderr output")
-    (while (accept-process-output stderr-process 1))
-
-    (delete-process process)
-    (delete-process stderr-process)
-
-    ;; Ensure `read-only-mode' is off, and clear `dtb-buffer' output from previous runs
-    (with-current-buffer dtb-buffer (read-only-mode 0) (erase-buffer))
-
-    ;; Append `stdout' to `dtb-buffer'
-    (with-current-buffer stdout (append-to-buffer dtb-buffer (point-min) (point-max)))
-
-    ;; Show a message (unlikely) or popup buffer (likely) with the `dtc' stderr
-    (with-current-buffer stderr (save-excursion (when virtual-dts-show-stderr (display-message-or-buffer (buffer-string)))))
-
-    ;; Delete the intermediate 'stdout' and `stderr' buffers
-    (kill-buffer stdout)
-    (kill-buffer stderr)
-
-    ;; Return the `dtb' buffer
-    (message "dtb-buffer: %s (%s)" dtb-buffer (buffer-size dtb-buffer))
-    dtb-buffer))
+  (let* ((dtb-base-name (file-name-base (buffer-file-name buffer)))
+         (stdout (generate-new-buffer (format " *%s.dtb<stdout>" dtb-base-name)))
+         (stderr (generate-new-buffer (format " *%s.dtb<stderr>" dtb-base-name)))
+         process
+         stderr-process)
+    (with-current-buffer stdout
+      (set-buffer-multibyte nil))
+    (unwind-protect
+        (progn
+          (setq process
+                (make-process :name "dtc"
+                              :command (list "dtc" "-@" "-I" "dts" "-O" "dtb" "-")
+                              :buffer stdout
+                              :stderr stderr
+                              :coding 'binary
+                              :connection-type 'pipe
+                              :file-handler t
+                              :noquery t))
+          (setq stderr-process (get-buffer-process stderr))
+          (unless (and process stderr-process)
+            (error "Process unexpectedly nil"))
+          (set-process-sentinel process #'ignore)
+          (set-process-sentinel stderr-process #'ignore)
+          (with-current-buffer buffer
+            (process-send-region process (point-min) (point-max)))
+          (process-send-eof process)
+          (while (process-live-p process)
+            (accept-process-output process 0.1))
+          (while (process-live-p stderr-process)
+            (accept-process-output stderr-process 0.1))
+          (let ((status (process-exit-status process)))
+            (unless (eql status 0)
+              (user-error "dtc failed: %s"
+                          (string-trim (with-current-buffer stderr
+                                         (buffer-string))))))
+          (with-current-buffer stderr
+            (when virtual-dts-show-stderr
+              (display-message-or-buffer (buffer-string))))
+          (let ((dtb-buffer (generate-new-buffer (format "*%s.dtb" dtb-base-name))))
+            (with-current-buffer dtb-buffer
+              (set-buffer-multibyte nil))
+            (with-current-buffer stdout
+              (append-to-buffer dtb-buffer (point-min) (point-max)))
+            (with-current-buffer dtb-buffer
+              (setq-local buffer-file-coding-system 'no-conversion)
+              (set-buffer-modified-p nil))
+            dtb-buffer))
+      (when (and process (process-live-p process))
+        (delete-process process))
+      (when (and stderr-process (process-live-p stderr-process))
+        (delete-process stderr-process))
+      (when (buffer-live-p stdout)
+        (kill-buffer stdout))
+      (when (buffer-live-p stderr)
+        (kill-buffer stderr)))))
 
 ;;;###autoload
 (defun virtual-dts ()
@@ -183,31 +196,30 @@ Value is used when calling `read-only-mode'. See `read-only-mode' for supported 
 
 ;;;###autoload
 (defun virtual-dts-to-dtb-before-save ()
-  "Convert a `dts' representation of a `dtb' back to binary format before saving."
-  ;; Protect against I/O errors
+  "Prepare the current dts buffer to be written as a dtb."
   (setq-local file-precious-flag t)
+  (when (buffer-live-p virtual-dts--dtb-buffer)
+    (kill-buffer virtual-dts--dtb-buffer))
+  (setq-local virtual-dts--dtb-buffer nil)
+  (setq-local virtual-dts-saved-position (point))
+  (setq-local virtual-dts--saving t))
 
-  ;; Set a variable used to restore the position in the `after-save-hook'
-  (setq virtual-dts-saved-position (point))
-
-  (let ((inhibit-read-only t)
-        (coding-system-for-write 'binary)
-        (buffer-file-coding-system 'binary)
-        (dtb-buffer (virtual-dts-to-dtb (current-buffer))))
-    (with-current-buffer (current-buffer)
-
-      (setq-local last-coding-system-used 'binary)
-      (replace-buffer-contents dtb-buffer)
-      (set-buffer-modified-p t)))
-  nil)
+(defun virtual-dts--write-region-annotate (start _end)
+  "Supply dtb bytes to `write-region' when saving a whole dts buffer."
+  (when (and virtual-dts--saving (null start))
+    (setq-local virtual-dts--saving nil)
+    (setq-local virtual-dts--dtb-buffer (virtual-dts-to-dtb (current-buffer)))
+    (set-buffer virtual-dts--dtb-buffer)
+    nil))
 
 ;;;###autoload
 (defun virtual-dts-to-dtb-after-save ()
-  "Restore the buffer position and mode after saving."
-
-  ;; Restore the position saved in the `before-save-hook'
-  (with-current-buffer (current-buffer)
-    (virtual-dts-mode)
+  "Restore point and clean up the temporary buffer after saving."
+  (setq-local virtual-dts--saving nil)
+  (when (buffer-live-p virtual-dts--dtb-buffer)
+    (kill-buffer virtual-dts--dtb-buffer))
+  (setq-local virtual-dts--dtb-buffer nil)
+  (when virtual-dts-saved-position
     (goto-char virtual-dts-saved-position)))
 
 ;;;###autoload
@@ -216,28 +228,37 @@ Value is used when calling `read-only-mode'. See `read-only-mode' for supported 
   "Major mode for viewing the equivalent `dts' for a `dtb' file."
   (let ((inhibit-read-only t))
     (erase-buffer)
-    (insert-buffer-substring (virtual-dts-buffer (buffer-file-name (current-buffer))))
+    (let ((dts-buffer (virtual-dts-buffer (buffer-file-name (current-buffer)))))
+      (unwind-protect
+          (insert-buffer-substring dts-buffer)
+        (when (buffer-live-p dts-buffer)
+          (kill-buffer dts-buffer))))
     (set-buffer-modified-p nil)
-    (read-only-mode virtual-dts-readonly))
+    (setq-local buffer-file-coding-system 'no-conversion)
+    (setq buffer-read-only virtual-dts-readonly))
 
   (add-hook 'change-major-mode-hook #'virtual-dts-mode-exit nil t)
-  (add-hook 'write-file-functions #'virtual-dts-to-dtb-before-save nil t)
+  (add-hook 'before-save-hook #'virtual-dts-to-dtb-before-save nil t)
+  (add-hook 'write-region-annotate-functions #'virtual-dts--write-region-annotate nil t)
   (add-hook 'after-save-hook #'virtual-dts-to-dtb-after-save nil t))
 
 ;;;###autoload
 (defun virtual-dts-mode-exit ()
   "Restore virtual-dts-mode when switching to another mode."
-
+  (when (and (buffer-modified-p)
+             (not (yes-or-no-p "Discard unsaved changes in virtual-dts buffer? ")))
+    (user-error "Mode change cancelled"))
   (remove-hook 'change-major-mode-hook #'virtual-dts-mode-exit t)
 
-  (let ((inhibit-read-only t))
+  (let ((inhibit-read-only t)
+        (coding-system-for-read 'no-conversion))
     (erase-buffer)
     (insert-file-contents (buffer-file-name))
     (set-buffer-modified-p nil)
-    (read-only-mode nil)))
+    (setq buffer-read-only nil)))
 
 ;;;###autoload
-(add-to-list 'auto-mode-alist '(".+\\.dtb\\|dtbo\\'" . virtual-dts-mode))
+(add-to-list 'auto-mode-alist '("\\.\\(?:dtb\\|dtbo\\)\\'" . virtual-dts-mode))
 
 (provide 'virtual-dts-mode)
 ;;; virtual-dts-mode.el ends here
